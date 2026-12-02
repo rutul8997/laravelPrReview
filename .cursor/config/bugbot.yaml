@@ -1,0 +1,33 @@
+# Cursor Bugbot — mirrors the User Services Claude review behaviour.
+# Bugbot reads this from the PR base branch. Enable the repo + Autofix in
+# Cursor Dashboard → Automations → Bugbot (YAML cannot turn Autofix on by itself).
+#
+# Manual trigger on a PR: comment `cursor review` or `bugbot run`
+version: 1
+
+triggers:
+  # Same as Claude workflow: skip draft PRs
+  drafts: false
+  # Same as Claude on synchronize: review every push (with incremental below)
+  frequency: everyPush
+
+review:
+  # Prefer higher effort on sensitive paths (auth, money, migrations, secrets)
+  effort: smart
+  smartPrompt: >
+    Use high when the PR touches auth, login, password, token, oauth, jwt, session,
+    permission, role, policy, guard, middleware, payment, stripe, billing, invoice,
+    refund, price, pricing, order, checkout, cart, shipping, wallet, secret, encrypt,
+    webhook, migration, database schema, .env, or config. Use high when the diff is
+    large (roughly more than 1,500 changed lines). Otherwise use default.
+  # Same as Claude incremental scope on later pushes
+  incremental: true
+
+prSummary:
+  mode: comment
+  riskScore: true
+
+# Same idea as Claude autofix pushing to the PR branch (max attempts are dashboard-controlled).
+# Requires Autofix enabled in Cursor Bugbot Automations; this only sets the mode when Autofix is on.
+autofix:
+  mode: existingBranch

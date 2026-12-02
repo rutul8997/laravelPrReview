@@ -1,0 +1,52 @@
+# Merge every PR into a working branch automatically once the required checks
+# (pr-guard and Cursor Bugbot) pass. Nobody needs to press Merge.
+# Needs "Allow auto-merge" turned on in the repo settings.
+# Add the label no-auto-merge to a PR to keep it manual. Adding it later turns auto-merge off again,
+# and the label is read live, because a label added seconds after opening is missing from the
+# event payload of the run that the open started. If the live label lookup fails, auto-merge
+# stays off (the PR is left manual) rather than being turned on without the check.
+name: Auto-merge
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, labeled, unlabeled]
+    branches: [main, develop, develop-new, develop-uat]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    if: "github.event.action != 'labeled' && !github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'no-auto-merge')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Turn on auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          sleep 20
+          if ! labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name'); then
+            echo "::warning::Could not read the PR labels, so auto-merge stays off. Merge by hand, or remove and re-add a label to try again."
+            exit 0
+          fi
+          if grep -qx 'no-auto-merge' <<<"$labels"; then
+            echo "Label no-auto-merge is on the PR now. Leaving it manual."
+            exit 0
+          fi
+          gh pr merge "$PR" --auto --merge -R "$REPO" \
+            || echo "::warning::Could not turn on auto-merge. Check that 'Allow auto-merge' is on in the repo settings."
+
+  disable:
+    if: "github.event.action == 'labeled' && github.event.label.name == 'no-auto-merge'"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Turn off auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr merge "$PR" --disable-auto -R "$REPO" || echo "Auto-merge was not on."

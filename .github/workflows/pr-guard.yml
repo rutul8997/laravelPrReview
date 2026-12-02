@@ -1,0 +1,124 @@
+# PR guard: fast checks that must pass before a pull request can merge.
+# Checks only the files the pull request changes, so existing code is not re-judged.
+#   1. Conflict markers (<<<<<<< / >>>>>>>)
+#   2. Syntax: PHP (php -l), JS/JSX/TS/TSX (esbuild parse), Python (py_compile), JSON
+#   3. No new .env files or private keys
+#   4. Secret scan of the PR's commits (gitleaks)
+#   5. No single file with a huge diff (catches formatter churn); add the label
+#      "allow-large-diff" to the PR to skip this one check on purpose.
+#
+# Label events: a label other than "allow-large-diff" (no-auto-fix, no-auto-merge, ...)
+# runs the full guard in its own concurrency group, so it cannot cancel a guard run
+# that is already going. It must still run the real "pr-guard" job: GitHub judges
+# the required check by the newest run of this workflow on the head commit, so a
+# renamed or skipped label run leaves "pr-guard" as "Expected" and blocks the merge.
+name: PR guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+concurrency:
+  group: pr-guard-${{ github.event.pull_request.number }}${{ ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-large-diff') && format('-label-ignored-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MAX_FILE_DIFF: "15000"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: List changed files
+        run: |
+          git diff --name-only --diff-filter=ACMR "$BASE_SHA...$HEAD_SHA" > /tmp/changed.txt
+          echo "Changed files: $(wc -l < /tmp/changed.txt)"
+
+      - name: Conflict markers
+        run: |
+          bad=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            if grep -IEn '^(<<<<<<<|>>>>>>>)( |$)' "$f"; then echo "::error file=$f::merge conflict marker"; bad=1; fi
+          done < /tmp/changed.txt
+          exit $bad
+
+      - name: PHP syntax
+        run: |
+          bad=0
+          grep -E '\.php$' /tmp/changed.txt | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done > /tmp/php.txt || true
+          [ -s /tmp/php.txt ] || { echo "no PHP files"; exit 0; }
+          php -v | head -1
+          while IFS= read -r f; do
+            out=$(php -l "$f" 2>&1) || { echo "$out"; echo "::error file=$f::PHP syntax error"; bad=1; }
+          done < /tmp/php.txt
+          exit $bad
+
+      - name: JS / TS syntax
+        run: |
+          grep -E '\.(js|jsx|mjs|cjs|ts|tsx)$' /tmp/changed.txt | grep -vE '(^|/)(dist|build|vendor|node_modules|public/(js|css|build))/|\.min\.js$' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done > /tmp/js.txt || true
+          [ -s /tmp/js.txt ] || { echo "no JS/TS files"; exit 0; }
+          npm i -g esbuild@0.24.0 >/dev/null 2>&1
+          bad=0
+          while IFS= read -r f; do
+            case "$f" in
+              *.ts) loader=ts ;; *.tsx) loader=tsx ;; *) loader=jsx ;;
+            esac
+            out=$(esbuild "$f" --loader:.${f##*.}=$loader --log-level=error --outfile=/dev/null 2>&1) || { echo "$out"; echo "::error file=$f::JS/TS syntax error"; bad=1; }
+          done < /tmp/js.txt
+          exit $bad
+
+      - name: Python syntax
+        run: |
+          bad=0
+          grep -E '\.py$' /tmp/changed.txt | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done > /tmp/py.txt || true
+          [ -s /tmp/py.txt ] || { echo "no Python files"; exit 0; }
+          while IFS= read -r f; do
+            python3 -m py_compile "$f" || { echo "::error file=$f::Python syntax error"; bad=1; }
+          done < /tmp/py.txt
+          exit $bad
+
+      - name: JSON syntax
+        run: |
+          bad=0
+          grep -E '\.json$' /tmp/changed.txt | grep -vE '(^|/)(tsconfig[^/]*|jsconfig[^/]*|\.vscode/[^/]*|\.eslintrc|devcontainer)\.json$|(^|/)\.vscode/' | while IFS= read -r f; do [ -f "$f" ] && echo "$f"; done > /tmp/json.txt || true
+          [ -s /tmp/json.txt ] || { echo "no JSON files"; exit 0; }
+          while IFS= read -r f; do
+            python3 -m json.tool "$f" > /dev/null || { echo "::error file=$f::invalid JSON"; bad=1; }
+          done < /tmp/json.txt
+          exit $bad
+
+      - name: No new env files or private keys
+        run: |
+          bad=0
+          git diff --name-only --diff-filter=A "$BASE_SHA...$HEAD_SHA" > /tmp/added.txt
+          if grep -E '(^|/)\.env([.-][^/]*)?$' /tmp/added.txt | grep -vE '\.(example|sample|template)$'; then
+            echo "::error::Do not commit .env files. Put real values in the server or a secrets store, and only commit .env.example."; bad=1
+          fi
+          if grep -E '\.(pem|key|p12|pfx)$|(^|/)id_(rsa|ed25519)$' /tmp/added.txt; then
+            echo "::error::Do not commit private keys or certificates."; bad=1
+          fi
+          exit $bad
+
+      - name: Secret scan (gitleaks)
+        run: |
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar xz gitleaks
+          ./gitleaks git --log-opts="$BASE_SHA..$HEAD_SHA" --redact --no-banner --exit-code 1
+
+      - name: Huge single-file diff
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'allow-large-diff') }}
+        run: |
+          git diff --numstat "$BASE_SHA...$HEAD_SHA" \
+            | grep -vE '(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|composer\.lock)$' \
+            | awk -v max="$MAX_FILE_DIFF" '$1!="-" && ($1+$2)>max {print; bad=1} END {exit bad}' \
+            || { echo "::error::A single file changes more than $MAX_FILE_DIFF lines. If this is intended, add the label allow-large-diff."; exit 1; }
